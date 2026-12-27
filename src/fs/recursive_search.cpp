@@ -126,9 +126,14 @@ struct luciole::RecursiveSearch::State : std::enable_shared_from_this<State> {
     scan->pending.pop_front();
     scan->current->shared = std::make_shared<const Location>(scan->current->location);
     const auto file = gioFile(scan->current->location);
+    std::string attributes = kAttributes;
+    if (scan->current->location.isRecent()) {
+      attributes.append("," G_FILE_ATTRIBUTE_STANDARD_TARGET_URI ",").append(kRecentModified);
+    }
     auto* request = new Request{shared_from_this(), scan};
     g_file_enumerate_children_async(
-        file.get(), kAttributes, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, G_PRIORITY_DEFAULT, scan->cancellable.get(),
+        file.get(), attributes.c_str(), G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, G_PRIORITY_DEFAULT,
+        scan->cancellable.get(),
         [](GObject* source, GAsyncResult* result, gpointer data) {
           const std::unique_ptr<Request> request(static_cast<Request*>(data));
           GError* error = nullptr;
@@ -275,6 +280,9 @@ struct luciole::RecursiveSearch::State : std::enable_shared_from_this<State> {
     }
     if (location.isTrash()) {
       entry.setTrash(readTrashInfo(info));
+    }
+    if (location.isRecent()) {
+      readRecentItem(info, entry);
     }
     scan->entries.push_back(std::move(entry));
   }

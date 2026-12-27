@@ -30,6 +30,10 @@ namespace luciole {
   // The kind a chooser treats `entry` as: a link counts as its native target's kind, or stays a link when that cannot
   // be read. Following a link can block on a slow or hung mount.
   FileType chosenType(const DirectoryEntry& entry);
+  // The file name a chooser goes by: for a Recent item its file's, since the item's own name is only GVfs's id for it.
+  std::string chosenName(const DirectoryEntry& entry);
+  // The rows a chooser lists: folders only, or files matching `filter`; empty when everything is listed.
+  DirectoryModel::EntryFilter chooserEntryFilter(bool directory, const FileFilter* filter);
   // Whether selecting an item of the chosen kind while saving offers its name to save over; folders are entered.
   bool offersSaveName(FileType chosen);
   // The selected entries of `model`, in row order.

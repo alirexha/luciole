@@ -25,31 +25,6 @@
 
 namespace {
   const Logger kLog("file-chooser");
-
-  // Listings report links as links, without their target's kind; the session resolves the selected ones on a worker,
-  // so every filter keeps links (and entries of unread kind) rather than hiding a linked folder or file.
-  bool unresolved(const luciole::EntryBrief& brief) {
-    return brief.symlink || brief.type == luciole::FileType::Symlink || brief.type == luciole::FileType::Unknown;
-  }
-
-  luciole::DirectoryModel::EntryFilter entryFilter(bool directory, const luciole::FileFilter* filter) {
-    using luciole::FileType;
-    if (directory) {
-      return [](const luciole::EntryBrief& brief, const luciole::DirectoryEntry*) {
-        return brief.type == FileType::Directory || unresolved(brief);
-      };
-    }
-    if (filter == nullptr) {
-      return {};
-    }
-    return [filter = *filter](const luciole::EntryBrief& brief, const luciole::DirectoryEntry* known) {
-      if (brief.type == FileType::Directory || unresolved(brief)) {
-        return true;
-      }
-      const char* type = known != nullptr && known->contentType ? known->contentType->c_str() : nullptr;
-      return filter.matches(brief.name, type);
-    };
-  }
 } // namespace
 
 FileChooserSession::FileChooserSession(
@@ -234,7 +209,7 @@ std::unique_ptr<Node> FileChooserSession::attach(
   // Saving names one destination; SaveFiles chooses a folder, like a folder chooser.
   const bool folders = m_request.directory || m_request.mode == luciole::FileChooserMode::SaveFiles;
   page.browser().model().setSingleSelection(!m_request.multiple || saving());
-  if (auto filter = entryFilter(folders, activeFilter())) {
+  if (auto filter = luciole::chooserEntryFilter(folders, activeFilter())) {
     page.setEntryFilter(filter);
   }
 
@@ -441,7 +416,7 @@ void FileChooserSession::offerName(const luciole::DirectoryEntry& entry) {
     }
   };
   if (!luciole::isLink(entry)) {
-    offer(entry.type, entry.name);
+    offer(entry.type, luciole::chosenName(entry));
     return;
   }
   // A link's target may sit on a slow or hung mount, so it is followed on a worker. The answer is dropped when the
@@ -451,7 +426,8 @@ void FileChooserSession::offerName(const luciole::DirectoryEntry& entry) {
   const std::weak_ptr<int> lifetime = m_lifetime;
   luciole::runJob<luciole::FileType>(
       token, [entry] { return luciole::chosenType(entry); },
-      [this, lifetime, token, offer, id = entry.id, name = entry.name, typed = m_name->value()](auto result) {
+      [this, lifetime, token, offer, id = entry.id, name = luciole::chosenName(entry),
+       typed = m_name->value()](auto result) {
         if (!lifetime.expired() && !token.cancelled() && result && m_namedFrom == id && m_name->value() == typed) {
           offer(*result, name);
           m_surface->requestUpdate();
@@ -496,7 +472,7 @@ void FileChooserSession::finishOpen(
   if (saving()) {
     // Enter with nothing selected saves; activating a file saves over it.
     if (targets.size() == 1 && m_name != nullptr) {
-      m_name->setValue(targets.front().name);
+      m_name->setValue(luciole::chosenName(targets.front()));
       m_namedFrom = targets.front().id;
     }
     if (targets.size() <= 1) {
@@ -514,7 +490,7 @@ const luciole::FileFilter* FileChooserSession::activeFilter() const noexcept {
 void FileChooserSession::applyActiveFilter(std::size_t index) {
   m_activeFilter = index;
   const bool folders = m_request.directory || m_request.mode == luciole::FileChooserMode::SaveFiles;
-  m_page->setEntryFilter(entryFilter(folders, activeFilter()));
+  m_page->setEntryFilter(luciole::chooserEntryFilter(folders, activeFilter()));
 }
 
 void FileChooserSession::save() {

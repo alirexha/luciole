@@ -2,7 +2,9 @@
 #include "browser/chooser_policy.h"
 #include "event_loop/glib_poll_source.h"
 #include "fs/directory_entries.h"
+#include "fs/gio_interop.h"
 #include "fs/recent_files.h"
+#include "fs/recursive_search.h"
 #include "test_check.h"
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -183,6 +186,114 @@ namespace {
     );
   }
 
+  // GVfs names Recent items by a hash, so choosers filter and offer them by their file's name.
+  void chooserNames() {
+    const auto image = recentItem("1a2b", luciole::Location::fromPath("/tmp/elsewhere/photo.png"), false);
+    const auto text = recentItem("3c4d", luciole::Location::fromPath("/tmp/elsewhere/notes.txt"), false);
+    const auto lost = recentItem("5e6f", std::nullopt, false);
+    TEST_CHECK(luciole::chosenName(image) == "photo.png" && luciole::chosenName(lost) == "5e6f");
+
+    const auto lists = [](const char* glob, const luciole::DirectoryEntry& entry) {
+      const luciole::FileFilter filter({{.kind = luciole::FilePattern::Kind::Glob, .pattern = glob}});
+      const luciole::DirectoryEntries entries{entry};
+      return luciole::chooserEntryFilter(false, &filter)(entries.brief(0), entries.known(0));
+    };
+    TEST_CHECK(lists("*.png", image) && !lists("*.png", text) && !lists("*.png", lost));
+    TEST_CHECK(lists("*.*", image) && lists("*.*", text));
+    TEST_CHECK(!lists("1a2b", image));
+  }
+
+  // A stand-in for GVfs's recent backend: one item, reported with only the attributes asked for, as GVfs does.
+  struct RecentFile {
+    GObject parent;
+    char* uri;
+  };
+  struct RecentFileClass {
+    GObjectClass parent;
+  };
+  struct RecentItems {
+    GFileEnumerator parent;
+    GFileAttributeMatcher* matcher;
+    bool done;
+  };
+  struct RecentItemsClass {
+    GFileEnumeratorClass parent;
+  };
+  void recentFileInterface(GFileIface* iface);
+  // GObject's generated entry-point names are part of its C API.
+  // NOLINTBEGIN(readability-identifier-naming)
+  G_DEFINE_TYPE_WITH_CODE(
+      RecentFile, recent_file, G_TYPE_OBJECT, G_IMPLEMENT_INTERFACE(G_TYPE_FILE, recentFileInterface)
+  )
+  G_DEFINE_TYPE(RecentItems, recent_items, G_TYPE_FILE_ENUMERATOR)
+  void recent_file_init(RecentFile*) {}
+  void recent_file_class_init(RecentFileClass* klass) {
+    G_OBJECT_CLASS(klass)->finalize = +[](GObject* object) {
+      g_free(reinterpret_cast<RecentFile*>(object)->uri);
+      G_OBJECT_CLASS(recent_file_parent_class)->finalize(object);
+    };
+  }
+  void recent_items_init(RecentItems*) {}
+  void recent_items_class_init(RecentItemsClass* klass) {
+    G_OBJECT_CLASS(klass)->finalize = +[](GObject* object) {
+      g_file_attribute_matcher_unref(reinterpret_cast<RecentItems*>(object)->matcher);
+      G_OBJECT_CLASS(recent_items_parent_class)->finalize(object);
+    };
+    auto& iface = *G_FILE_ENUMERATOR_CLASS(klass);
+    iface.next_file = +[](GFileEnumerator* source, GCancellable*, GError**) -> GFileInfo* {
+      auto& items = *reinterpret_cast<RecentItems*>(source);
+      if (std::exchange(items.done, true)) {
+        return nullptr;
+      }
+      auto* info = g_file_info_new();
+      g_file_info_set_attribute_mask(info, items.matcher);
+      g_file_info_set_name(info, "1a2b");
+      g_file_info_set_display_name(info, "photo.png");
+      g_file_info_set_file_type(info, G_FILE_TYPE_REGULAR);
+      const luciole::GioPtr<GIcon> icon(g_themed_icon_new("image-png"));
+      g_file_info_set_icon(info, icon.get());
+      g_file_info_set_attribute_string(info, G_FILE_ATTRIBUTE_STANDARD_TARGET_URI, "file:///tmp/elsewhere/photo.png");
+      return info;
+    };
+    iface.close_fn = +[](GFileEnumerator*, GCancellable*, GError**) -> gboolean { return TRUE; };
+  }
+  // NOLINTEND(readability-identifier-naming)
+  GFile* recentFile(GVfs*, const char* uri, gpointer) {
+    auto* file = reinterpret_cast<RecentFile*>(g_object_new(recent_file_get_type(), nullptr));
+    file->uri = g_strdup(uri);
+    return G_FILE(file);
+  }
+  void recentFileInterface(GFileIface* iface) {
+    iface->get_uri = +[](GFile* file) { return g_strdup(reinterpret_cast<RecentFile*>(file)->uri); };
+    iface->is_native = +[](GFile*) -> gboolean { return FALSE; };
+    iface->get_relative_path = +[](GFile*, GFile*) -> char* { return nullptr; };
+    iface->resolve_relative_path = +[](GFile*, const char* name) {
+      return recentFile(nullptr, std::format("recent:///{}", name).c_str(), nullptr);
+    };
+    iface->enumerate_children = +[](GFile* file, const char* attributes, GFileQueryInfoFlags, GCancellable*, GError**) {
+      auto* items = reinterpret_cast<RecentItems*>(g_object_new(recent_items_get_type(), "container", file, nullptr));
+      items->matcher = g_file_attribute_matcher_new(attributes);
+      return G_FILE_ENUMERATOR(items);
+    };
+  }
+
+  // Search results keep the file they stand for, like the items of the listing.
+  void searching() {
+    TEST_CHECK(g_vfs_register_uri_scheme(
+        g_vfs_get_default(), "recent", recentFile, nullptr, nullptr, nullptr, nullptr, nullptr
+    ));
+    luciole::RecursiveSearch search;
+    search.start(luciole::Location::recent(), "photo", false);
+    until([&] { return search.snapshot().status != luciole::DirectoryStatus::Loading; });
+    TEST_CHECK(search.snapshot().status == luciole::DirectoryStatus::Ready && search.snapshot().entries.size() == 1);
+    const auto& found = search.snapshot().entries[0];
+    TEST_CHECK(
+        found.recentTarget() && *found.recentTarget() == luciole::Location::fromPath("/tmp/elsewhere/photo.png")
+    );
+    TEST_CHECK(luciole::chosenName(found) == "photo.png" && found.parentDisplayName() == "/tmp/elsewhere");
+    TEST_CHECK(g_vfs_unregister_uri_scheme(g_vfs_get_default(), "recent"));
+  }
+
   // Recent lists the files used last first; re-sorting it and changing the default stay separate.
   void sorting() {
     using luciole::SortField;
@@ -289,6 +400,8 @@ int main(int argc, char** argv) {
   edits();
   store();
   items();
+  chooserNames();
   sorting();
+  searching();
   return 0;
 }

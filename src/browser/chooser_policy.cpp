@@ -36,6 +36,12 @@ namespace {
     }
     return decision;
   }
+
+  // Listings report links as links, without their target's kind; the session resolves the selected ones on a worker,
+  // so every filter keeps links (and entries of unread kind) rather than hiding a linked folder or file.
+  bool unresolved(const luciole::EntryBrief& brief) {
+    return brief.symlink || brief.type == FileType::Symlink || brief.type == FileType::Unknown;
+  }
 } // namespace
 
 bool luciole::isLink(const DirectoryEntry& entry) { return entry.symlink || entry.type == FileType::Symlink; }
@@ -54,6 +60,29 @@ luciole::FileType luciole::chosenType(const DirectoryEntry& entry) {
     return FileType::Directory;
   }
   return S_ISREG(info.st_mode) ? FileType::Regular : FileType::Special;
+}
+
+std::string luciole::chosenName(const DirectoryEntry& entry) {
+  const auto* target = entry.recentTarget();
+  return target != nullptr ? target->basename().value_or(entry.name) : entry.name;
+}
+
+luciole::DirectoryModel::EntryFilter luciole::chooserEntryFilter(bool directory, const FileFilter* filter) {
+  if (directory) {
+    return [](const EntryBrief& brief, const DirectoryEntry*) {
+      return brief.type == FileType::Directory || unresolved(brief);
+    };
+  }
+  if (filter == nullptr) {
+    return {};
+  }
+  return [filter = *filter](const EntryBrief& brief, const DirectoryEntry* known) {
+    if (brief.type == FileType::Directory || unresolved(brief)) {
+      return true;
+    }
+    const char* type = known != nullptr && known->contentType ? known->contentType->c_str() : nullptr;
+    return known != nullptr ? filter.matches(chosenName(*known), type) : filter.matches(brief.name, type);
+  };
 }
 
 luciole::ChooserDecision luciole::chooserDecision(

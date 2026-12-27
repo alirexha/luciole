@@ -16,6 +16,8 @@
 // GIO bridge for code that drives GIO itself: fs, operations, thumbnails, imaging,
 // platform, and clipboard sources. browser, config, ui, and app use the typed fs API.
 namespace luciole {
+  struct DirectoryEntry;
+
   GioPtr<GFile> gioFile(const Location& location);
   Location locationFromFile(GFile* file);
   GCancellable* gioCancellable(const CancelToken& token);
@@ -43,6 +45,10 @@ namespace luciole {
   FileIconSource readIconSource(GIcon* icon);
   FileIconSource readFileIcon(GFileInfo* info, const Location& location);
   TrashInfo readTrashInfo(GFileInfo* info);
+  // When a Recent item was last used; GVfs's recent backend reports it.
+  inline constexpr const char* kRecentModified = "recent::modified";
+  // Reads the file a Recent item stands for, from standard::target-uri and kRecentModified.
+  void readRecentItem(GFileInfo* info, DirectoryEntry& entry);
 
   // Deduplicates the icon sources of one listing. Not thread-safe.
   class FileIconPool {
